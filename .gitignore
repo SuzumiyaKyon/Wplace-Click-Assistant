@@ -1,0 +1,8 @@
+# 本机运行时生成的配置（上次拾取的目标颜色 / 忽略区域），每台机器不同，不应入库
+exclusion_zones.txt
+
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+.venv/
+venv/
