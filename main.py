@@ -9,8 +9,14 @@ from pynput import keyboard
 from threading import Thread
 import math
 import os
+import re
 from sklearn.linear_model import LinearRegression
 import json
+
+try:
+    import win32gui  # 可选依赖：仅用于取窗口类名 / 前台窗口句柄
+except ImportError:
+    win32gui = None
 
 # -------------------【日志与文件配置】-------------------
 logging.basicConfig(
@@ -49,14 +55,33 @@ USE_SPACEBAR_DRAG = False          # 是否启用空格拖动优化。
 PIXEL_ADJACENCY_THRESHOLD = 25   # 判断像素是否连续的距离阈值。
 
 # 5. 窗口与区域配置
-TARGET_WINDOW_TITLE = "Paint the world"
+# 【重要】Wplace 的网页标题会实时变化，例如显示可用/剩余像素数：
+#   "(1)Wplace - 7024 / 7030"、"Wplace - Paint the world"、"Paint the world - Wplace"
+# 所以这里【不要】填完整标题，只填标题里永远不变的部分。
+# 查找策略：去掉开头的 "(1)" 这类计数后，标题以 ANCHORS 中任一关键字开头即算命中；
+# 命中一次后会缓存窗口句柄，之后标题怎么变都不影响；实在匹配不上可用 F8 手动绑定。
+# 想支持新的标题写法，往下面两个元组里加关键字即可（全部小写）。
+TARGET_WINDOW_ANCHORS = ("wplace", "paint the world")
+# 标题只是"包含"关键字、但并不以它开头 -> 视为低可信，默认不采用，避免误绑仓库页/搜索页
+TARGET_WINDOW_KEYWORDS = ("wplace", "paint the world")
+TARGET_WINDOW_ALLOW_LOOSE_MATCH = False
+# 标题含这些内容的窗口直接排除（当前目录名、编辑器/终端标题等）
+WINDOW_TITLE_BLACKLIST = ("wplace-click-assistant", "deepseek harness")
+# 以这些内容开头的窗口直接排除（PowerShell / 终端）
+WINDOW_TITLE_PREFIX_BLACKLIST = ("ps ", "c:\\windows", "administrator:", "cmd", "windows powershell", "mingw", "mintty")
+# 真正的浏览器窗口类名（Chrome/Edge/Brave/Electron 系 与 Firefox）
+BROWSER_WINDOW_CLASSES = ("chrome_widgetwin_1", "mozillawindowclass")
+# 终端窗口类名，直接排除
+NON_TARGET_WINDOW_CLASSES = ("consolewindowclass", "cascadia_hosting_window_class", "mintty")
+
 CROP_WINDOW_TOP = 185            # 从窗口顶部裁剪掉的高度，用于避开地址栏/书签栏。
 EXCLUSION_ZONES = []            # 备用列表, 脚本会优先从 exclusion_zones.txt 加载。
 
 # 6. 热键配置
-# 热键已更新：暂停/继续为 'w'，取色为 'q'
+# 热键已更新：暂停/继续为 'w'，取色为 'q'，手动绑定窗口为 F8
 HOTKEY_RUN_PAUSE = keyboard.KeyCode.from_char('w')
 HOTKEY_PICK_COLOR = keyboard.KeyCode.from_char('q')
+HOTKEY_BIND_WINDOW = keyboard.Key.f8
 HOTKEY_ZONE_CORNER = keyboard.Key.f9
 HOTKEY_ZONE_SAVE = keyboard.Key.f10
 HOTKEY_TERMINATE = keyboard.KeyCode.from_char('g') # G键，用于终止脚本
@@ -211,15 +236,208 @@ def save_exclusion_data(zone_rect=None, color_rgb=None):
     load_exclusion_zones()
 
 # -------------------【核心绘画逻辑】-------------------
+# -------------------【目标窗口查找（抗标题变化）】-------------------
+_bound_window = {"hwnd": None, "title": ""}
+
+def _window_class_name(hwnd):
+    """取窗口类名（小写）。没装 pywin32 时返回空串，退化为纯标题判断。"""
+    if win32gui is None:
+        return ""
+    try:
+        return win32gui.GetClassName(hwnd).lower()
+    except Exception:
+        return ""
+
+def _strip_leading_badge(title):
+    """去掉标题开头的未读计数，如 '(1)Wplace - 7024 / 7030' -> 'Wplace - 7024 / 7030'。"""
+    t = title.strip()
+    for open_ch, close_ch in (("(", ")"), ("[", "]")):
+        if t.startswith(open_ch):
+            end = t.find(close_ch)
+            if 0 < end <= 6 and t[1:end].strip().isdigit():
+                t = t[end + 1:].strip()
+            break
+    return t
+
+def _window_title_rank(title):
+    """
+    判断窗口标题像不像 Wplace 页面：
+      2 = 去掉计数前缀后以某个锚点关键字开头（最可信，扛得住标题里的实时像素数变化）
+      1 = 只是标题里包含关键字（可能是仓库页/搜索结果/终端标题，不可靠）
+      0 = 不是目标窗口
+    """
+    t = _strip_leading_badge(title).lower()
+    if not t:
+        return 0
+    if any(bad in t for bad in WINDOW_TITLE_BLACKLIST):
+        return 0
+    if t.startswith(tuple(WINDOW_TITLE_PREFIX_BLACKLIST)):
+        return 0
+    if t.startswith(tuple(anchor.lower() for anchor in TARGET_WINDOW_ANCHORS)):
+        return 2
+    for kw in TARGET_WINDOW_KEYWORDS:
+        if re.search(rf"\b{re.escape(kw.lower())}\b", t):
+            return 1
+    return 0
+
+def _make_window_info(window, hwnd):
+    """把窗口对象转成几何信息；窗口最小化或尺寸异常时返回 None。"""
+    try:
+        title = window.title or ""
+        if window.isMinimized:
+            logging.warning(f"目标窗口已最小化，请先还原窗口: '{title}'")
+            return None
+        left, top = int(window.left), int(window.top)
+        width, height = int(window.width), int(window.height)
+    except Exception as e:
+        logging.error(f"读取窗口信息失败: {e}")
+        return None
+    if width < 100 or height < 100:
+        return None
+    return {"hwnd": hwnd, "title": title, "left": left, "top": top, "width": width, "height": height}
+
+def find_target_window(force_rescan=False):
+    """
+    查找 Wplace 窗口。三层策略，专门对付"标题实时变化"：
+      1) 已缓存的窗口句柄只要还在，就直接复用（标题再变也没关系）；
+      2) 否则按锚点关键字重新匹配：去掉 '(1)' 后必须以 ANCHORS 中某个关键字开头；
+      3) 仍然找不到时，提示用户切到游戏页按 F8 手动绑定。
+    """
+    try:
+        all_windows = list(gw.getAllWindows())
+    except Exception as e:
+        logging.error(f"枚举窗口失败: {e}")
+        return None
+
+    by_hwnd = {}
+    for w in all_windows:
+        try:
+            by_hwnd[int(w._hWnd)] = w
+        except Exception:
+            continue
+
+    # 1) 已缓存的窗口仍然存在 -> 直接复用
+    if not force_rescan:
+        bound_hwnd = _bound_window.get("hwnd")
+        bound_window = by_hwnd.get(bound_hwnd) if bound_hwnd is not None else None
+        if bound_window is not None and bound_window.visible:
+            info = _make_window_info(bound_window, bound_hwnd)
+            if info:
+                return info
+            # 最小化时 _make_window_info 已提示，这里继续尝试重新匹配
+
+    # 2) 按关键字重新匹配
+    best = None       # (score, hwnd, window)
+    loose_hits = []   # 标题含 Wplace 但不以它开头的窗口，仅用于提示
+    for hwnd, w in by_hwnd.items():
+        try:
+            if not w.visible:
+                continue
+            title = w.title or ""
+            rank = _window_title_rank(title)
+            if rank == 0:
+                continue
+            if rank == 1:
+                loose_hits.append(title)
+                if not TARGET_WINDOW_ALLOW_LOOSE_MATCH:
+                    continue
+            cls = _window_class_name(hwnd)
+            if cls in NON_TARGET_WINDOW_CLASSES:
+                continue
+            if w.isMinimized:
+                continue
+            if int(w.width) < 100 or int(w.height) < 100:
+                continue
+
+            score = 300.0 if rank == 2 else 100.0
+            if cls in BROWSER_WINDOW_CLASSES:
+                score += 60
+            try:
+                if w.isActive:
+                    score += 30
+            except Exception:
+                pass
+            score += min(max(1, w.width * w.height) / 50000.0, 20.0)
+            if best is None or score > best[0]:
+                best = (score, hwnd, w)
+        except Exception:
+            continue
+
+    if best is not None:
+        _, hwnd, w = best
+        if hwnd != _bound_window.get("hwnd"):
+            logging.info(f"已锁定目标窗口: hwnd={hex(hwnd)} 标题='{w.title}'（之后标题变化不再影响识别）")
+        _bound_window["hwnd"] = hwnd
+        _bound_window["title"] = w.title
+        return _make_window_info(w, hwnd)
+
+    # 3) 都没找到，给出可操作提示
+    if loose_hits:
+        shown = " | ".join(loose_hits[:3])
+        logging.warning(
+            f"未找到 Wplace 游戏页窗口，但有 {len(loose_hits)} 个窗口标题里含 {TARGET_WINDOW_KEYWORDS}: {shown}。"
+            f" 若其中之一就是游戏页，请切换到它并按 F8 手动绑定。"
+        )
+    else:
+        anchors_text = " / ".join(repr(a) for a in TARGET_WINDOW_ANCHORS)
+        logging.warning(
+            f"未找到目标窗口（要求标题去掉 '(1)' 这类计数后以 {anchors_text} 开头）。"
+            f" 请确认浏览器窗口未最小化；或切换到游戏页按 F8 手动绑定。"
+        )
+    return None
+
+def bind_foreground_window():
+    """F8：把当前前台窗口手动绑定为目标窗口，彻底绕开标题匹配。"""
+    hwnd, title = None, ""
+    if win32gui is not None:
+        try:
+            hwnd = int(win32gui.GetForegroundWindow())
+            title = win32gui.GetWindowText(hwnd)
+        except Exception:
+            hwnd = None
+    if not hwnd:
+        try:
+            w = gw.getActiveWindow()
+            if w is not None:
+                hwnd, title = int(w._hWnd), w.title
+        except Exception:
+            pass
+    if not hwnd:
+        logging.warning("F8 绑定失败: 取不到当前前台窗口。")
+        return
+
+    _bound_window["hwnd"] = hwnd
+    _bound_window["title"] = title
+    logging.info(f"F8 已绑定目标窗口: hwnd={hex(hwnd)} 标题='{title}'")
+
+    # 常见的误绑：把终端/控制台窗口当成了浏览器（它的标题里常带当前目录名 "Wplace-..."）
+    if _window_class_name(hwnd) in NON_TARGET_WINDOW_CLASSES:
+        logging.warning("注意: 绑定的窗口是终端（控制台）窗口，不是浏览器。请切换到游戏页所在的浏览器窗口再按 F8。")
+    elif not any(anchor.lower() in title.lower() for anchor in TARGET_WINDOW_ANCHORS):
+        logging.warning(
+            f"注意: 该窗口标题不含 {TARGET_WINDOW_ANCHORS} 中任何关键字，"
+            f"请确认绑定的是游戏页所在的浏览器窗口。"
+        )
+
+    info = get_active_window_info()
+    if info:
+        logging.info(f"绑定窗口的内容区(已裁剪顶部 {CROP_WINDOW_TOP}px): {info}")
+    else:
+        logging.warning("绑定窗口无效（可能已最小化或尺寸异常），请还原后重新按 F8。")
+
 def get_active_window_info():
-    """获取并返回当前活动窗口的信息, 用于坐标转换"""
-    windows = gw.getWindowsWithTitle(TARGET_WINDOW_TITLE)
-    if not windows: return None
-    window = windows[0]
-    # pygetwindow.top 是指窗口标题栏顶部，所以这里需要加上它来获得窗口内容区域的顶部
-    win_x = max(0, window.left)
-    win_y = max(0, window.top)
-    return {'left': win_x, 'top': win_y + CROP_WINDOW_TOP, 'width': window.width, 'height': window.height - CROP_WINDOW_TOP}
+    """获取目标窗口的内容区信息（已裁剪掉浏览器顶部地址栏/书签栏）"""
+    win = find_target_window()
+    if not win:
+        return None
+    win_x = max(0, win["left"])
+    win_y = max(0, win["top"])
+    return {
+        "left": win_x,
+        "top": win_y + CROP_WINDOW_TOP,
+        "width": win["width"],
+        "height": win["height"] - CROP_WINDOW_TOP,
+    }
 
 def group_targets_for_drag(targets):
     """将相邻的像素点分组, 用于空格拖动优化"""
@@ -249,7 +467,8 @@ def scan_for_targets():
     logging.info("------------ 开始扫描新任务 ------------")
     win_info = get_active_window_info()
     if not win_info:
-        logging.warning(f"未找到目标窗口 '{TARGET_WINDOW_TITLE}'。")
+        # 具体原因(最小化/标题不符/候选列表)已由 find_target_window 打印
+        logging.warning(f"未找到目标窗口，本次扫描取消。")
         return False
     
     target_window_info = win_info
@@ -335,7 +554,7 @@ def on_press(key):
 
     # 在任何功能键按下时, 如果脚本在运行, 则先暂停
     if script_active:
-        if key in [HOTKEY_PICK_COLOR, HOTKEY_ZONE_CORNER, HOTKEY_ZONE_SAVE]:
+        if key in [HOTKEY_PICK_COLOR, HOTKEY_BIND_WINDOW, HOTKEY_ZONE_CORNER, HOTKEY_ZONE_SAVE]:
             pause_script(f"功能键 {key} 按下")
     
     # 'q' 键: 拾取颜色
@@ -346,6 +565,11 @@ def on_press(key):
         TARGET_COLOR_RGB = real_color
         save_exclusion_data(color_rgb=real_color) # 立即保存新颜色
         logging.info(f"颜色选择: 鼠标位置 {pos}, 悬停色 {hover_color}, 预测真实颜色 -> {real_color}")
+        return
+
+    # 'F8' 键: 手动把当前前台窗口绑定为目标窗口（标题再变也不影响）
+    if key == HOTKEY_BIND_WINDOW:
+        bind_foreground_window()
         return
 
     # F9/F10: 区域选择
@@ -390,7 +614,18 @@ def start_keyboard_listener():
 def main():
     load_exclusion_zones()
     logging.info(f"“究极人性化”脚本 v6 已启动。调试模式: {'开启' if DEBUG_MODE else '关闭'}")
-    logging.info(f"W:启动/暂停 | Q:取色 | F9-F9-F10:定义并保存忽略区域 | G:强制退出脚本")
+    logging.info(f"W:启动/暂停 | Q:取色 | F8:绑定当前窗口 | F9-F9-F10:定义并保存忽略区域 | G:强制退出脚本")
+    if win32gui is None:
+        logging.warning("未检测到 pywin32，窗口匹配会退化为纯标题判断；建议执行 pip install pywin32")
+
+    # 启动时先尝试识别一次目标窗口，把结果（或失败原因）直接打在日志里
+    _startup_window = find_target_window()
+    if _startup_window:
+        logging.info(
+            f"目标窗口已就绪: 标题='{_startup_window['title']}' "
+            f"窗口原点=({_startup_window['left']},{_startup_window['top']}) "
+            f"截图起点=({_startup_window['left']},{_startup_window['top'] + CROP_WINDOW_TOP})"
+        )
     
     global last_mouse_pos
     last_mouse_pos = pyautogui.position()
